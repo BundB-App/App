@@ -709,12 +709,17 @@ function merge(a,b,colls=COLLS,empty=emptyState){
   return out;
 }
 function dropBefore(st, t, colls=COLLS){ for(const c of colls){ for(const id of Object.keys(st[c]||{})){ if((st[c][id].updatedAt||0) <= t) delete st[c][id]; } } }
-/* Bestand heute: Buchungen mit Datum in der Zukunft zählen erst ab ihrem Tag
+/* Bestand heute (oder zum Stichtag at): Buchungen mit Datum danach zählen erst ab ihrem Tag
    (Reservierungen buchen die Entnahme auf den ersten Tag des Zeitraums, die Rückgabe auf den Tag danach). */
-function stockMap(){
-  const m={}, t=today(); for(const mv of live('movements')) if(!mv.date || mv.date<=t) m[mv.articleId]=(m[mv.articleId]||0)+Number(mv.qty||0);
+function stockMap(at){
+  const m={}, t=at||today(); for(const mv of live('movements')) if(!mv.date || mv.date<=t) m[mv.articleId]=(m[mv.articleId]||0)+Number(mv.qty||0);
   return m;
 }
+/* Inventur zum Stichtag: Soll = Bestand an diesem Tag, damit Buchungen nach dem Stichtag erhalten bleiben.
+   Stichtag in der Zukunft gibt es nicht (die Korrektur würde erst dann zählen). */
+const invLater = (date, ids) => live('movements').filter(m=>m.date && m.date>date && m.date<=today() && ids.has(m.articleId)).length;
+let invDateV = '';
+const invAt = () => invDateV && invDateV<=today() ? invDateV : today();
 const fmt = (n,d=2) => (Math.round(n*1000)/1000).toLocaleString('de-DE',{maximumFractionDigits:d});
 const eur = n => Number(n||0).toLocaleString('de-DE',{style:'currency',currency:'EUR'});
 
@@ -1338,7 +1343,9 @@ async function loadXl(file){
   }catch(e){ toast(e.message); }
 }
 function bookXl(){
-  const date=$('#xlDate')?.value||today(); const st=stockMap(); let nNew=0,nMv=0,nUpd=0;
+  const date=$('#xlDate')?.value||today();
+  if(date>today()){ toast('Der Stichtag darf nicht in der Zukunft liegen.'); return; }
+  const st=stockMap(date), ids=new Set(); let nNew=0,nMv=0,nUpd=0;
   for(const it of XL.rows){ if(!it.on) continue;
     let a = it.match ? S.articles[it.match] : findArticle(it);
     if(!a){ a=put('articles',{id:uid(), name:it.name, alias:it.alias||'', desc:it.desc, kind:it.kind||'ware', unit:it.unit, unitPl:it.unitPl, category:it.cat||'',
@@ -1353,12 +1360,14 @@ function bookXl(){
       if(JSON.stringify(a)!==before){ put('articles',a); nUpd++; }
     }
     const diff = Math.round(((it.qty||0)-(st[a.id]||0))*1000)/1000;
+    ids.add(a.id);
     if(diff!==0){ put('movements',{id:uid(), articleId:a.id, qty:diff, type:'inv', date, note:it.match?'Bestand aus Excel':'Anfangsbestand (Import)'}); nMv++; }
   }
-  persist(); XL=null; view='bestand'; render(); toast(`Bestand übernommen: ${nNew} neue Artikel, ${nUpd} aktualisiert, ${nMv} Buchungen`);
+  const later = invLater(date, ids);
+  persist(); XL=null; view='bestand'; render(); toast(`Bestand übernommen: ${nNew} neue Artikel, ${nUpd} aktualisiert, ${nMv} Buchungen${later?` · ${later} spätere Buchungen nach dem ${dDE(date)} bleiben erhalten`:''}`);
 }
 function vXl(){
-  const st=stockMap(); const on=XL.rows.filter(r=>r.on).length;
+  const st=stockMap(); const stA=stockMap(XL.date && XL.date<=today() ? XL.date : today()); const on=XL.rows.filter(r=>r.on).length;
   const nNew=XL.rows.filter(r=>!r.match).length, nEmpty=XL.rows.filter(r=>r.empty).length;
   const kinds=Object.keys(KINDS).map(k=>[k,XL.rows.filter(r=>(r.kind||'ware')===k).length]).filter(x=>x[1]);
   return `<div class="stack">
@@ -1368,7 +1377,7 @@ function vXl(){
       <div class="stat"><span class="eyebrow">Neu</span><b class="num">${nNew}</b></div>
       ${kinds.map(([k,n])=>`<div class="stat"><span class="eyebrow">${KINDS[k]}</span><b class="num">${n}</b></div>`).join('')}</div>
     ${nEmpty?`<div class="small muted">${nEmpty} Zeilen ohne Bestand werden mit 0 übernommen.</div>`:''}
-    <div class="row"><label class="f" style="width:170px">Stichtag<input type="date" id="xlDate" value="${esc(XL.date||today())}"></label>
+    <div class="row"><label class="f" style="width:170px">Stichtag<input type="date" id="xlDate" max="${today()}" value="${esc(XL.date && XL.date<=today() ? XL.date : today())}"></label>
       <button class="btn primary" data-act="xlBook" style="align-self:end">${on} Positionen übernehmen</button>
       <button class="btn" data-act="xlCancel" style="align-self:end">Abbrechen</button></div>
     <div class="panel tbl"><table class="xl"><thead><tr><th></th><th>Artikel</th><th>Gruppe · Typ</th><th>Einheit</th><th class="r">Bestand neu</th><th class="r">bisher</th><th>Status</th></tr></thead><tbody>
@@ -1377,7 +1386,7 @@ function vXl(){
       <td class="small"><span class="muted">${esc(r.cat||'–')}</span><br>${r.kind?`<span class="pill ${r.kind==='ware'?'ok':''}">${KINDS[r.kind]}</span>`:''}</td>
       <td class="small">${r.unit?esc(r.unit)+(r.unitPl&&r.unitPl!==r.unit?' / '+esc(r.unitPl):''):'<span class="muted">–</span>'}</td>
       <td class="r num">${r.qty===null?'<span class="pill bad">unlesbar</span>':fmt(r.qty,3)+(r.empty?' <span class="small muted">(leer)</span>':'')}</td>
-      <td class="r num muted">${r.match?fmt(st[r.match]||0,3):'–'}</td>
+      <td class="r num muted">${r.match?fmt(stA[r.match]||0,3):'–'}</td>
       <td>${r.match?'<span class="pill">vorhanden</span>':'<span class="pill ok">neu</span>'}</td></tr>`).join('')}
     </tbody></table></div>
   </div>`;
@@ -1652,7 +1661,7 @@ function vBuchungen(){
 }
 
 function invRows(arts){
-  const st=stockMap();
+  const st=stockMap(invAt());
   return `<div class="tbl"><table><thead><tr><th>Artikel</th><th class="r">Soll</th><th class="r">Ist · Diff.</th></tr></thead><tbody>${arts.map(a=>{
     const soll=st[a.id]||0; const v=invCounts[a.id]; const has=v!==undefined && v!=='';
     const diff = has ? parseNum(v)-soll : null;
@@ -1679,7 +1688,7 @@ function vInventur(){
     <p class="muted" style="margin:0">Trage den gezählten Bestand ein, auch Dezimalwerte wie 6,75 für angebrochene Flaschen. Leere Felder bleiben unverändert. Beim Buchen wird die Differenz als Inventurbuchung erfasst${DBX.connected?' und ein Protokoll im Ordner <code>Inventur</code> abgelegt':''}.</p>
     ${listControls('invq')}
     ${groupArts(arts).map(g=>grpHtml('inv', g, invRows, invCnt(g.arts))).join('') || '<div class="panel empty">Keine Treffer.</div>'}
-    <div class="row inv-foot"><label class="f" style="width:170px">Stichtag<input type="date" id="invDate" value="${today()}"></label>
+    <div class="row inv-foot"><label class="f" style="width:170px">Stichtag<input type="date" id="invDate" max="${today()}" value="${invAt()}"></label>
       <button class="btn primary" data-act="bookInv" style="align-self:end">Differenzen buchen${counted?` (${counted} gezählt)`:''}</button></div>
   </div>`;
 }
@@ -1886,12 +1895,14 @@ function ekLineFrom(it, party, eventId, pos){
 
 function ekTake(id, quiet){
   const e = ES.ekEvents[id]; if(!e || e.took) return;
-  const c = ekCalc(id); let n = 0; const res = {};
+  const c = ekCalc(id); let n = 0; const res = {}, qty = {};
   for(const r of c.rows){
-    for(const t of r.take||[]){ const a=S.articles[t.id];
-      put('movements',{id:uid(), articleId:t.id, qty:-t.qty, type:'manual', reason:'Entnahme Veranstaltung', date:today(), note:e.name, ekId:id}); n++; }
+    for(const t of r.take||[]) qty[t.id] = (qty[t.id]||0) + Number(t.qty||0);
     if(r.res>0) res[r.famId] = r.res;
   }
+  // Feste ID je Veranstaltung und Artikel: entnehmen zwei Geräte gleichzeitig, bleibt nach dem Sync nur eine Buchung
+  for(const [aid, q] of Object.entries(qty)){ if(!(q>0)) continue;
+    put('movements',{id:ekMvId(id, aid), articleId:aid, qty:-q, type:'manual', reason:'Entnahme Veranstaltung', date:today(), note:e.name, ekId:id}); n++; }
   e.took = {at:now(), res}; put('ekEvents', e); persist();
   if(!quiet) toast(n || Object.keys(res).length ? `Aus Lager entnommen: ${n} Buchungen${Object.keys(res).length?`, ${Object.keys(res).length} Geräte reserviert`:''}` : 'Nichts im Lager, nichts entnommen.');
 }
@@ -1922,6 +1933,7 @@ function ekLearn(l){
    Leistungen (Geräte) werden nur für Veranstaltungen am selben Tag reserviert (e.took.res), sie kommen zurück.
    Die eigene Entnahme zählt für die eigene Liste weiter als Lagerbestand, für alle anderen ist sie weg. */
 const ekTookMv = id => live('movements').filter(m=>m.ekId===id);
+const ekMvId = (id, a) => `ek|${id}|${a}`;
 function ekResOthers(id){ return rvOthers(id).taken; }   // Leistungen: was andere Veranstaltungen im Zeitraum entnommen haben
 function ekCalc(id){
   const st = stockMap(); const fam = new Map();
@@ -2203,7 +2215,7 @@ function vEkEvent(){
       ${ekPdfOut && ekPdfOut.id===e.id ? `<div class="row" style="gap:8px"><span class="small muted">${esc(ekPdfOut.where)}</span>
         ${ekPdfOut.share?'<button class="btn sm" data-act="ekShare">Teilen</button>':''}<button class="btn sm" data-act="ekDownload">Herunterladen</button></div>`:''}
     </div>
-    <div class="row"><button class="btn sm danger" data-act="ekDel" data-id="${e.id}" data-confirm="Veranstaltung löschen? (auch in Reservierungen und Packliste)">Veranstaltung löschen</button></div>
+    <div class="row"><button class="btn sm danger" data-act="ekDel" data-id="${e.id}" data-confirm="Löschen? Entnommene Ware bleibt ausgebucht">Veranstaltung löschen</button></div>
   </div>`;
 }
 
@@ -2593,7 +2605,7 @@ function vRvEvent(){
         <button class="btn sm danger" data-act="ekDelLine" data-id="${l.id}" aria-label="Entfernen">✕</button></div>`).join('')}
       <div class="row"><button class="btn sm" data-act="rvAddLine">+ Leistung</button><button class="btn sm" data-act="ekReadOffer">Angebot einlesen</button></div>
     </div>
-    <div class="row"><button class="btn sm danger" data-act="ekDel" data-id="${e.id}" data-confirm="Veranstaltung löschen? (auch in Einkauf und Packliste)">Veranstaltung löschen</button></div>
+    <div class="row"><button class="btn sm danger" data-act="ekDel" data-id="${e.id}" data-confirm="Löschen? Entnommene Ware bleibt ausgebucht">Veranstaltung löschen</button></div>
   </div>`;
 }
 
@@ -3598,7 +3610,10 @@ document.addEventListener('click', async e=>{
     case 'ekDelLine': del('ekLines',id); persist(); render(); break;
     case 'ekOk': { const l=ES.ekLines[id]; l.how='bestätigt'; put('ekLines',l); ekLearn(l); persist(); render(); break; }
     case 'ekDel': { const ev=ES.ekEvents[id];
-      if(ev.rv) rvUntake(id, true); ekTookMv(id).forEach(m=>del('movements',m.id)); del('ekEvents',id); ekAllOf(id).forEach(l=>del('ekLines',l.id)); persist(); view = view==='rvEvent' ? 'reserv' : 'einkauf'; render(); toast('Veranstaltung gelöscht');
+      // Entnommene Ware bleibt ausgebucht (sie ist verbraucht); zurück ins Lager nur bewusst über „Entnahme zurücknehmen“
+      const kept = ekTookMv(id).length;
+      if(ev.rv) rvUntake(id, true); del('ekEvents',id); ekAllOf(id).forEach(l=>del('ekLines',l.id)); persist(); view = view==='rvEvent' ? 'reserv' : 'einkauf'; render();
+      toast(kept ? 'Veranstaltung gelöscht. Die entnommene Ware bleibt ausgebucht.' : 'Veranstaltung gelöscht');
       // Angebotsdateien werden nie verschoben oder gelöscht, nur gelesen (Wunsch Thomas, v65)
       break; }
     case 'ekImportNew': { const inp=document.createElement('input'); inp.type='file'; inp.accept='.pdf,.csv,.xml,application/pdf,text/csv'; const from=view;
@@ -3638,16 +3653,18 @@ document.addEventListener('click', async e=>{
     case 'cancelImp': IMP=null; render(); break;
     case 'book': el.disabled=true; if(!(await bookImport())) el.disabled=false; break;
     case 'bookInv': {
-      const date = $('#invDate').value || today(); const st=stockMap(); let n=0; const proto=[['Artikel','Einheit','Soll','Ist','Differenz']];
+      const date = $('#invDate').value || today();
+      if(date>today()){ toast('Der Stichtag darf nicht in der Zukunft liegen.'); return; }
+      const st=stockMap(date), ids=new Set(); let n=0; const proto=[['Artikel','Einheit','Soll','Ist','Differenz']];
       for(const [aid,v] of Object.entries(invCounts)){ if(v===''||v==null) continue; const ist=parseNum(v); if(isNaN(ist)) continue;
         const a=S.articles[aid]; if(!a||a.deleted) continue; const soll=st[aid]||0; const diff=Math.round((ist-soll)*1000)/1000;
-        proto.push([a.name,a.unit,fmt(soll),fmt(ist),fmt(diff)]);
+        proto.push([a.name,a.unit,fmt(soll),fmt(ist),fmt(diff)]); ids.add(aid);
         if(diff!==0){ put('movements',{id:uid(), articleId:aid, qty:diff, type:'inv', date, note:'Inventur'}); n++; } }
       if(proto.length===1){ toast('Keine Zählwerte eingetragen.'); return; }
-      persist(); invCounts={};
+      const later = invLater(date, ids); persist(); invCounts={}; invDateV='';
       if(DBX.connected){ const csv=proto.map(r=>r.map(c=>`"${String(c).replace(/"/g,'""')}"`).join(';')).join('\r\n');
         DBX.upload(P(`Inventur/Inventur_${date}.csv`), new Blob(['﻿'+csv],{type:'text/csv'}), 'add').catch(e=>toast('Protokoll nicht abgelegt: '+e.message)); }
-      render(); toast(n?`${n} Differenzen gebucht`:'Zählung stimmt mit dem Bestand überein'); break; }
+      render(); toast((n?`${n} Differenzen gebucht`:'Zählung stimmt mit dem Bestand überein')+(later?` · ${later} spätere Buchungen nach dem ${dDE(date)} bleiben erhalten`:'')); break; }
     case 'auth': {
       CFG.appKey = $('#cfg-key').value.trim() || APP_KEY; CFG.base = '/'+$('#cfg-base').value.trim().replace(/^\/+|\/+$/g,''); saveCfg();
       if(!CFG.appKey){ toast('Bitte den App key eintragen.'); return; }
@@ -3685,7 +3702,7 @@ document.addEventListener('input', e=>{
   }
   if(AV && t.id==='av-q'){ AV.q = t.value; $('#av-list').innerHTML = avListHtml(); return; }
   if(t.id==='search' || t.id==='invq'){ if(t.id==='search') search=t.value; else invQ=t.value; const id=t.id, pos=t.selectionStart; render(); const s=$('#'+id); if(s){ s.focus(); s.setSelectionRange(pos,pos); } return; }
-  if(t.dataset.inv){ invCounts[t.dataset.inv]=t.value; const soll=stockMap()[t.dataset.inv]||0; const d=parseNum(t.value)-soll; const cell=$('#diff-'+t.dataset.inv);
+  if(t.dataset.inv){ invCounts[t.dataset.inv]=t.value; const soll=stockMap(invAt())[t.dataset.inv]||0; const d=parseNum(t.value)-soll; const cell=$('#diff-'+t.dataset.inv);
     cell.innerHTML = t.value===''||isNaN(d) ? '' : `<b class="${d>=0?'plus':'minus'}">${d>0?'+':''}${fmt(d,3)}</b>`;
     const g=t.closest('details.grp'); if(g){ const n=g.querySelector('.grp-n'); if(n) n.textContent=invCnt(GRP.inv[g.dataset.g]||[]); }
     const c=Object.values(invCounts).filter(v=>v!==''&&v!=null).length, b=document.querySelector('[data-act=bookInv]'); if(b) b.textContent='Differenzen buchen'+(c?` (${c} gezählt)`:'');
@@ -3703,6 +3720,8 @@ document.addEventListener('input', e=>{
 document.addEventListener('change', e=>{
   const t=e.target;
   if(t.dataset.xl!==undefined && XL){ XL.rows[+t.dataset.xl].on=t.checked; render(); return; }
+  if(t.id==='invDate'){ invDateV=t.value; if(invDateV>today()){ toast('Der Stichtag darf nicht in der Zukunft liegen.'); invDateV=''; } render(); return; }
+  if(t.id==='xlDate' && XL){ XL.date=t.value; if(XL.date>today()){ toast('Der Stichtag darf nicht in der Zukunft liegen.'); XL.date=today(); } render(); return; }
   if(t.id==='onlyLow'){ onlyLow=t.checked; render(); return; }
   if(t.id==='hideSvc'){ hideSvc=t.checked; render(); return; }
   if(t.id==='mvFilter'){ mvFilter=t.value; render(); return; }
